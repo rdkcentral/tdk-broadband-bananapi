@@ -26,45 +26,107 @@ loop=1
 EROUTER_IP4=""
 EROUTER_IP6=""
 
-add_v4firewall_rule()
+log_msg()
 {
-        #insert ipv4_firewall rule to enable comunication between TM and Test agent
-        iptables -I INPUT -i $EROUTER_IF -p tcp -m tcp --dport $STATUS_PORT -j ACCEPT
-        iptables -I INPUT -i $EROUTER_IF -p tcp -m tcp --dport $AGENT_PORT -j ACCEPT
-        iptables -I INPUT -i $EROUTER_IF -p tcp -m tcp --dport $MONITOR_PORT -j ACCEPT
+    echo "tdk_firewall_service.sh: $*"
 }
 
-add_v6firewall_rule()
+# Restore individual legacy iptables rules without creating duplicates.
+ensure_iptables_port()
 {
-        #insert ipv6_firewall rule to enable comunication between TM and Test agent
-        ip6tables -I INPUT -i $EROUTER_IF -p tcp -m tcp --dport $STATUS_PORT -j ACCEPT
-        ip6tables -I INPUT -i $EROUTER_IF -p tcp -m tcp --dport $AGENT_PORT -j ACCEPT
-        ip6tables -I INPUT -i $EROUTER_IF -p tcp -m tcp --dport $MONITOR_PORT -j ACCEPT
+    tool=$1
+    port=$2
+    if ! "$tool" -C INPUT -i "$EROUTER_IF" -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
+        "$tool" -I INPUT -i "$EROUTER_IF" -p tcp --dport "$port" -j ACCEPT || \
+            log_msg "Failed to restore $tool TCP/$port"
+    fi
+}
+
+ensure_iptables_rules()
+{
+    for port in "$STATUS_PORT" "$AGENT_PORT" "$MONITOR_PORT"; do
+        ensure_iptables_port iptables "$port"
+        ensure_iptables_port ip6tables "$port"
+    done
+}
+
+# nft tables/chains may be absent while the platform rebuilds its firewall.
+# A tagged rule is inserted at the beginning of the existing INPUT chain.
+ensure_nft_loopback()
+{
+    family=$1
+    tag="TDK_LOOPBACK_${family}"
+    chain=$(nft -a list chain "$family" filter INPUT 2>/dev/null) || {
+        log_msg "Missing $family filter INPUT; retrying later"
+        return 1
+    }
+
+    # Reuse either our tagged rule or an existing general loopback ACCEPT.
+    if printf '%s\n' "$chain" | grep -F "comment \"$tag\"" >/dev/null; then
+        return 0
+    fi
+    if printf '%s\n' "$chain" | grep -E 'iifname "lo".* accept([[:space:]]|$)' >/dev/null; then
+        return 0
+    fi
+
+    if nft insert rule "$family" filter INPUT iifname "lo" counter accept comment "$tag"; then
+        log_msg "Restored NFTables $family loopback"
+    else
+        log_msg "Failed to restore NFTables $family loopback"
+        return 1
+    fi
+}
+
+ensure_nft_port()
+{
+    family=$1
+    port=$2
+    tag="TDK_TCP_${port}_${family}"
+    chain=$(nft -a list chain "$family" filter INPUT 2>/dev/null) || {
+        log_msg "Missing $family filter INPUT; retrying later"
+        return 1
+    }
+
+    if printf '%s\n' "$chain" | grep -F "comment \"$tag\"" >/dev/null; then
+        return 0
+    fi
+    if printf '%s\n' "$chain" | grep -E "iifname \"$EROUTER_IF\".*tcp dport $port([[:space:]]|$).*accept" >/dev/null; then
+        return 0
+    fi
+
+    if nft insert rule "$family" filter INPUT iifname "$EROUTER_IF" tcp dport "$port" counter accept comment "$tag"; then
+        log_msg "Restored NFTables $family TCP/$port"
+    else
+        log_msg "Failed to restore NFTables $family TCP/$port"
+        return 1
+    fi
+}
+
+ensure_nft_rules()
+{
+    if ! command -v nft >/dev/null 2>&1; then
+        log_msg "NFTables selected but nft command unavailable"
+        return 1
+    fi
+    for family in ip ip6; do
+        ensure_nft_loopback "$family"
+        for port in "$STATUS_PORT" "$AGENT_PORT" "$MONITOR_PORT"; do
+            ensure_nft_port "$family" "$port"
+        done
+    done
 }
 
 start_firewall_service()
 {
-        while [ $loop -eq 1 ]
-        do
-                check_v4_rule=`iptables-save | grep -E "$EROUTER_IF -p tcp -m tcp --dport $STATUS_PORT -j ACCEPT"`
-                check_v6_rule=`ip6tables-save | grep -E "$EROUTER_IF -p tcp -m tcp --dport $STATUS_PORT -j ACCEPT"`
-
-                if [ "$check_v4_rule" == "" ];then
-                        echo "tdk_firewall_service.sh: v4 rule is missing in iptables, adding now"
-                        add_v4firewall_rule
-                fi
-
-                if [ "$check_v6_rule" == "" ];then
-                        echo "tdk_firewall_service.sh: v6 rule is missing in ip6tables, adding now"
-                        add_v6firewall_rule
-                fi
-
-                sleep 60
-        done
+    while :; do
+        if [ "$(syscfg get nft_enable 2>/dev/null)" = "1" ]; then
+            ensure_nft_rules
+        else
+            ensure_iptables_rules
+        fi
+        sleep "$CHECK_INTERVAL"
+    done
 }
-
-
-######################### MAIN #######################
 
 start_firewall_service
 
